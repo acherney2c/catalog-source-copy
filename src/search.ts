@@ -33,7 +33,10 @@ export async function queryAllDocuments(
   console.log('');
 
   const allResults: CoveoSearchResult[] = [];
-  let lastRowId: number | null = null;
+  // rowid values (~1.8e18) exceed Number.MAX_SAFE_INTEGER, so keep them as exact strings.
+  let lastRowId: string | null = null;
+  const seen = new Set<string>();
+  let duplicates = 0;
   let totalCount: number | null = null;
   let page = 0;
   const maxPages = 300; // Safety limit (300 × 1000 = 300k docs max)
@@ -73,7 +76,13 @@ export async function queryAllDocuments(
       throw new Error(`Search API error (${response.status}): ${errorText}`);
     }
 
-    const data = (await response.json()) as CoveoSearchResponse;
+    // Parse with the source-text reviver so 64-bit integer fields keep their exact digits.
+    const text = await response.text();
+    const data = JSON.parse(text, (key, value, context?: { source?: string }) =>
+      (key === 'rowid' || key === 'sysrowid') && typeof value === 'number' && context?.source
+        ? context.source
+        : value,
+    ) as CoveoSearchResponse;
 
     if (totalCount === null) {
       totalCount = data.totalCount;
@@ -88,15 +97,21 @@ export async function queryAllDocuments(
     const results = data.results || [];
     if (results.length === 0) break;
 
-    allResults.push(...results);
+    for (const r of results) {
+      if (seen.has(r.uniqueId)) {
+        duplicates++;
+        continue;
+      }
+      seen.add(r.uniqueId);
+      allResults.push(r);
+    }
     console.log(`   Fetched ${results.length} (total: ${allResults.length} / ${totalCount})`);
 
     // Advance cursor
     const lastResult = results[results.length - 1]!;
     const raw = lastResult.raw?.['rowid'] ?? lastResult.raw?.['sysrowid'];
-    if (typeof raw === 'number') lastRowId = raw;
-    else if (typeof raw === 'string') lastRowId = parseInt(raw, 10) || lastRowId;
-    else console.warn('   ⚠️  Could not read rowid from last result — cursor may repeat documents');
+    if (typeof raw === 'string' && /^\d+$/.test(raw)) lastRowId = raw;
+    else throw new Error(`Could not read an exact rowid from the last result (got ${JSON.stringify(raw)})`);
 
     if (results.length < pageSize) break;
 
@@ -104,6 +119,10 @@ export async function queryAllDocuments(
   }
 
   console.log(`\n✅ Search complete: ${allResults.length} documents retrieved`);
+  if (duplicates > 0) console.warn(`   ⚠  Dropped ${duplicates} duplicate results (same uniqueId)`);
+  if (totalCount !== null && allResults.length !== totalCount) {
+    console.warn(`   ⚠  Retrieved ${allResults.length} but totalCount was ${totalCount}`);
+  }
   return allResults;
 }
 
