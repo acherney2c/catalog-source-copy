@@ -53,13 +53,14 @@ function extractHostname(platform: string): string {
 // ─── High-level orchestrator ─────────────────────────────────────────────────
 
 /**
- * Stream all documents to a Coveo Catalog source using coveo-pushapi-cli's StreamApi.
+ * Stream documents to a Coveo Catalog source using coveo-pushapi-cli's StreamApi.
  *
- * Opens a stream, pushes documents in batches, then closes the stream.
- * On close, any documents NOT in the stream are removed from the source (full rebuild).
+ * `batches` yields documents in groups (one export file at a time), so memory use stays
+ * at one group. Each group is pushed in chunks of `config.batchSize`. On close, any
+ * documents NOT in the stream are removed from the source (full rebuild).
  */
-export async function streamDocuments(
-  documents: CatalogDocument[],
+export async function streamBatches(
+  batches: AsyncIterable<CatalogDocument[]>,
   config: StreamConfig,
   sourceId: string,
   options: { dryRun?: boolean } = {},
@@ -72,30 +73,31 @@ export async function streamDocuments(
   console.log(`   Source ID:    ${sourceId}`);
   console.log(`   Platform:     ${config.platform}`);
   console.log(`   Batch size:   ${batchSize}`);
-  console.log(`   Documents:    ${documents.length}`);
   console.log(`   Dry run:      ${dryRun}`);
   console.log('');
 
-  // ── Dry run ──
+  // ── Dry run: count documents and chunks, write a sample payload ──
   if (dryRun) {
-    const totalChunks = Math.ceil(documents.length / batchSize);
-    console.log('🏁 DRY RUN — Skipping actual stream.');
-    console.log(`   Total: ${documents.length} documents`);
-    console.log(`   Chunks: ${totalChunks}`);
-
-    const samplePayload: StreamChunkPayload = {
-      addOrUpdate: documents.slice(0, 3),
-      delete: [],
-    };
-    const outputDir = path.resolve(process.cwd(), 'export_output');
-    if (!fs.existsSync(outputDir)) {
-      fs.mkdirSync(outputDir, { recursive: true });
+    let total = 0;
+    let chunks = 0;
+    let sample: CatalogDocument[] | null = null;
+    for await (const group of batches) {
+      if (!sample) sample = group.slice(0, 3);
+      total += group.length;
+      chunks += Math.ceil(group.length / batchSize);
     }
+    console.log('🏁 DRY RUN — Skipping actual stream.');
+    console.log(`   Total: ${total} documents`);
+    console.log(`   Chunks: ${chunks}`);
+
+    const samplePayload: StreamChunkPayload = { addOrUpdate: sample ?? [], delete: [] };
+    const outputDir = path.resolve(process.cwd(), 'export_output');
+    fs.mkdirSync(outputDir, { recursive: true });
     const samplePath = path.join(outputDir, 'sample_stream_payload.json');
     fs.writeFileSync(samplePath, JSON.stringify(samplePayload, null, 2));
     console.log(`   Sample payload written to: ${samplePath}`);
 
-    return { searched: 0, transformed: 0, streamed: 0, failed: 0, dryRun: true };
+    return { searched: 0, transformed: total, streamed: 0, failed: 0, dryRun: true };
   }
 
   // ── Real stream ──
@@ -108,38 +110,31 @@ export async function streamDocuments(
   };
 
   const api = new CoveoStreamApi(cliConfig);
-  const totalChunks = Math.ceil(documents.length / batchSize);
   let streamed = 0;
   let failed = 0;
+  let chunk = 0;
 
   try {
-    // Step 1: Open stream — also uploads the first chunk's S3 URI
     console.log('🔄 Opening stream...');
     await api.openStream();
     console.log('   ✓ Stream opened');
 
-    // Step 2: Push chunks
-    // First batch uses the uploadUri from openStream;
-    // subsequent batches call POST /chunk to get a fresh S3 URI each time.
-    for (let i = 0; i < totalChunks; i++) {
-      const batchStart = i * batchSize;
-      const batchEnd = Math.min(batchStart + batchSize, documents.length);
-      const batch = documents.slice(batchStart, batchEnd);
-
-      console.log(`\n📦 Chunk ${i + 1}/${totalChunks} (${batch.length} documents)...`);
-
-      try {
-        await api.pushJsonPayload({ AddOrUpdate: batch });
-        streamed += batch.length;
-        console.log(`   ✓ Chunk ${i + 1} uploaded (${streamed}/${documents.length})`);
-      } catch (err) {
-        failed += batch.length;
-        const message = err instanceof Error ? err.message : String(err);
-        console.error(`   ✗ Chunk ${i + 1} failed: ${message}`);
+    for await (const group of batches) {
+      for (let start = 0; start < group.length; start += batchSize) {
+        const batch = group.slice(start, start + batchSize);
+        chunk++;
+        try {
+          await api.pushJsonPayload({ AddOrUpdate: batch });
+          streamed += batch.length;
+          console.log(`   ✓ Chunk ${chunk} uploaded (${batch.length} docs, ${streamed} total)`);
+        } catch (err) {
+          failed += batch.length;
+          const message = err instanceof Error ? err.message : String(err);
+          console.error(`   ✗ Chunk ${chunk} failed (${batch.length} docs): ${message}`);
+        }
       }
     }
 
-    // Step 3: Close stream
     console.log('\n🔄 Closing stream...');
     await api.closeStream();
     console.log('   ✓ Stream closed — source will update shortly');
@@ -150,7 +145,7 @@ export async function streamDocuments(
   }
 
   console.log(`\n✅ Stream complete: ${streamed} streamed, ${failed} failed`);
-  return { searched: 0, transformed: 0, streamed, failed, dryRun: false };
+  return { searched: 0, transformed: streamed + failed, streamed, failed, dryRun: false };
 }
 
 /**

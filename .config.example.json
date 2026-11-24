@@ -13,7 +13,13 @@
         "query": "@objecttype==availability",
         "pipeline": ""
       }
-    }
+    },
+    "fieldsToInclude": [
+      "title",
+      "ec_name",
+      "ec_category",
+      "rowid"
+    ]
   },
   "stream": {
     "platform": "https://api-au.cloud.coveo.com",

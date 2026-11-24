@@ -18,6 +18,10 @@ export interface SearchConfig {
   apiKey: string;
   platform: string;
   numberOfResults: number;
+  /** Only return these fields (Search API fieldsToInclude). Omit for all fields. */
+  fieldsToInclude?: string[];
+  /** Stop after this many pages. Omit for no limit. */
+  maxPages?: number;
   sources: Record<SourceType, SourceQuery>;
 }
 

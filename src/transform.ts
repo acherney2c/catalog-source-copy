@@ -184,7 +184,20 @@ function transformDocument(
 export function transformDocuments(
   searchResults: CoveoSearchResult[],
   transformConfig: TransformConfig,
+  options: { quiet?: boolean } = {},
 ): CatalogDocument[] {
+  if (options.quiet) {
+    const docs: CatalogDocument[] = [];
+    for (const result of searchResults) {
+      try {
+        docs.push(transformDocument(result, transformConfig));
+      } catch (err) {
+        console.error(`   ⚠️  Skipped document: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return docs;
+  }
+
   console.log(`\n🔄 Transforming ${searchResults.length} documents...`);
 
   const { fieldMapping = {}, excludeFields = [], includeAllFields, staticFields = {} } =

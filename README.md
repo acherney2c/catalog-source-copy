@@ -15,10 +15,11 @@ Supports both **product** and **availability** document types as separate catalo
 ```
 
 **Flow:**
-1. **Search** — Query the source org's Search API with pagination (handles >5000 results via date-windowing)
-2. **Export** — Write raw search results to `export_output/{products,availability}/` as JSON batches
-3. **Transform** — Rename/filter/add fields based on per-source-type transform config
-4. **Stream** — Open a stream → push document chunks → close the stream (atomic full rebuild)
+1. **Search + export** — Query the source org's Search API page by page (`@rowid` cursor) and write each page to `export_output/{products,availability}/export_NNNNN.json` as it arrives
+2. **Transform** — Rename/filter/add fields, one export file at a time
+3. **Stream** — Open a stream → push document chunks → close the stream (atomic full rebuild)
+
+Memory use stays at one page or one export file, so large catalogs (hundreds of thousands of documents) can be copied.
 
 ## Quick Start
 
@@ -88,6 +89,8 @@ Supports both **product** and **availability** document types as separate catalo
     "apiKey": "search-api-key-with-query-access",
     "platform": "https://platform-au.cloud.coveo.com",
     "numberOfResults": 1000,  // results per page (max 1000)
+    "fieldsToInclude": [],    // optional: only fetch these fields (smaller pages)
+    "maxPages": 300,          // optional: stop after N pages (default: no limit)
     "sources": {
       "products": {
         "query": "@objecttype==product",    // search query for products
@@ -150,6 +153,8 @@ Supports both **product** and **availability** document types as separate catalo
 | `apiKey` | Search API key with query access | *required* |
 | `platform` | Coveo Platform URL (search endpoint) | `https://platform.cloud.coveo.com` |
 | `numberOfResults` | Results per page (max 1000) | `1000` |
+| `fieldsToInclude` | Only fetch these fields (Search API `fieldsToInclude`); `rowid` is always added for the cursor | all fields |
+| `maxPages` | Stop after this many pages | no limit |
 | `sources.{type}.query` | Search query for this source type | *required* |
 | `sources.{type}.pipeline` | Query pipeline name | `""` |
 
@@ -229,9 +234,11 @@ Each document is a flat JSON object with `documentId` at the top level:
 
 ## Search API Pagination
 
-- The Coveo Search API v2 allows max 1000 results per request
-- `firstResult` + `numberOfResults` cannot exceed 5000
-- For indexes with >5000 matching documents, the tool uses **date-based windowing** to paginate beyond the 5000 limit
+- The Coveo Search API v2 allows max 1000 results per request, and `firstResult` + `numberOfResults` cannot exceed 5000
+- The tool sorts by `@rowid` and filters each next page with `@rowid>{last}`, so it never needs `firstResult`
+- `rowid` values (~1.8e18) exceed JavaScript's safe integer range; they are parsed from the JSON text and kept as strings
+- Duplicate `uniqueId`s are dropped, and the run warns when the written count differs from `totalCount` (documents indexed or removed during the run)
+- A response over 20 MB fails (`ResponseExceededMaximumSizeException`). Documents with many fields need a smaller `numberOfResults` or a `fieldsToInclude` list
 
 ## Requirements
 

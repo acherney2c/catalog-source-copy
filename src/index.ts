@@ -22,10 +22,17 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { queryAllDocuments, writeExportFiles } from './search.js';
-import { cleanSource, streamDocuments } from './stream.js';
+import { exportAllDocuments, listExportFiles } from './search.js';
+import { cleanSource, streamBatches } from './stream.js';
 import { transformDocuments } from './transform.js';
-import type { Config, CoveoSearchResult, PipelineResult, SourceType } from './types.js';
+import type {
+  CatalogDocument,
+  Config,
+  CoveoSearchResult,
+  PipelineResult,
+  SourceType,
+  TransformConfig,
+} from './types.js';
 
 // ─── Parse CLI arguments ────────────────────────────────────────────────────
 
@@ -168,35 +175,25 @@ function loadConfig(): Config {
   return config;
 }
 
-// ─── Load exported files for stream-only mode ───────────────────────────────
+// ─── Read exported files one at a time ──────────────────────────────────────
 
-function loadExportedResults(sourceType: SourceType): CoveoSearchResult[] {
-  const exportDir = path.join(EXPORT_BASE, sourceType);
-  if (!fs.existsSync(exportDir)) {
-    console.error(`❌ No export_output/${sourceType}/ directory found. Run search first.`);
-    process.exit(1);
-  }
-
-  const files = fs
-    .readdirSync(exportDir)
-    .filter((f) => f.startsWith('export_') && f.endsWith('.json'))
-    .sort();
-
-  if (files.length === 0) {
-    console.error(`❌ No export files found in export_output/${sourceType}/`);
-    process.exit(1);
-  }
-
-  console.log(`📂 Loading ${files.length} export file(s) for ${sourceType}...`);
-  let results: CoveoSearchResult[] = [];
+/**
+ * Yield transformed documents one export file at a time, so only one file is in memory.
+ * With `limit`, stop after that many documents.
+ */
+async function* transformedBatches(
+  files: string[],
+  transformConfig: TransformConfig,
+  limit: number | null,
+): AsyncGenerator<CatalogDocument[]> {
+  let remaining = limit ?? Infinity;
   for (const file of files) {
-    const data = JSON.parse(
-      fs.readFileSync(path.join(exportDir, file), 'utf8'),
-    ) as CoveoSearchResult[];
-    results = results.concat(data);
+    if (remaining <= 0) return;
+    const results = JSON.parse(fs.readFileSync(file, 'utf8')) as CoveoSearchResult[];
+    const docs = transformDocuments(results.slice(0, remaining), transformConfig, { quiet: true });
+    remaining -= docs.length;
+    yield docs;
   }
-  console.log(`   Loaded ${results.length} documents from disk`);
-  return results;
 }
 
 // ─── Run pipeline for a single source type ──────────────────────────────────
@@ -213,50 +210,47 @@ async function runPipeline(config: Config, sourceType: SourceType): Promise<Pipe
   }
 
   const exportDir = path.join(EXPORT_BASE, sourceType);
-  let searchResults: CoveoSearchResult[];
+  let searched = 0;
 
-  // ── Step 1: Search ──
+  // ── Step 1: Search, one export file per page ──
   if (mode === 'stream-only') {
-    searchResults = loadExportedResults(sourceType);
+    const files = listExportFiles(exportDir);
+    if (files.length === 0) {
+      console.error(`❌ No export files found in export_output/${sourceType}/. Run search first.`);
+      process.exit(1);
+    }
+    console.log(`📂 Streaming from ${files.length} export file(s) in export_output/${sourceType}/`);
   } else {
-    searchResults = await queryAllDocuments(config, sourceQuery);
-
-    if (limit && searchResults.length > limit) {
-      searchResults = searchResults.slice(0, limit);
-      console.log(`\n   ✂️  Limited to ${limit} documents`);
-    }
-
-    // Export raw search results to disk
-    writeExportFiles(searchResults, exportDir);
-
+    const exported = await exportAllDocuments(config, sourceQuery, exportDir, { limit });
+    searched = exported.written;
     if (mode === 'search-only') {
-      return { searched: searchResults.length, transformed: 0, streamed: 0, failed: 0, dryRun };
+      return { searched, transformed: 0, streamed: 0, failed: 0, dryRun };
     }
   }
 
-  // ── Step 2: Transform ──
+  // ── Step 2: Show what the transform does, on the first file ──
+  const files = listExportFiles(exportDir);
   const transformConfig = config.transform[sourceType];
-  const transformedDocs = transformDocuments(searchResults, transformConfig);
+  const first = JSON.parse(fs.readFileSync(files[0]!, 'utf8')) as CoveoSearchResult[];
+  transformDocuments(first.slice(0, 1), transformConfig);
 
-  if (transformedDocs.length === 0) {
-    console.log('\n⚠️  No documents to stream after transformation.');
-    return { searched: searchResults.length, transformed: 0, streamed: 0, failed: 0, dryRun };
-  }
-
-  // ── Step 3: Stream ──
+  // ── Step 3: Transform and stream file by file ──
   const streamSourceConfig = config.stream.sources[sourceType];
-  if (!streamSourceConfig?.sourceId) {
+  if (!dryRun && !streamSourceConfig?.sourceId) {
     console.error(`❌ config.stream.sources.${sourceType}.sourceId is required`);
     process.exit(1);
   }
 
-  const result = await streamDocuments(transformedDocs, config.stream, streamSourceConfig.sourceId, {
-    dryRun,
-  });
+  const result = await streamBatches(
+    transformedBatches(files, transformConfig, mode === 'stream-only' ? limit : null),
+    config.stream,
+    streamSourceConfig?.sourceId ?? '(none)',
+    { dryRun },
+  );
 
   return {
-    searched: searchResults.length,
-    transformed: transformedDocs.length,
+    searched,
+    transformed: result.transformed,
     streamed: result.streamed,
     failed: result.failed,
     dryRun: result.dryRun,

@@ -1,27 +1,55 @@
 /**
- * search.ts — Query Coveo Search API and paginate through all results
+ * search.ts — Query the Coveo Search API and export every matching document to disk
  *
- * Uses the Coveo Search API v2 to retrieve ALL matching documents with ALL their fields.
- * Paginates using @rowid cursor from the first page — sort by @rowid ascending,
- * use each page's last rowid as a "greater than" filter for the next page.
- * Since rowid is unique per document there are no cursor collisions.
+ * Paginates with an @rowid cursor: sort by @rowid ascending and use each page's last
+ * rowid as a "greater than" filter for the next page. Each page is written to its own
+ * export file as soon as it arrives, so memory use stays at one page regardless of how
+ * many documents match.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import type { Config, CoveoSearchResponse, CoveoSearchResult, SourceQuery } from './types.js';
+import type { Config, CoveoSearchResponse, SourceQuery } from './types.js';
 
 const DEBUG = process.env['DEBUG'] === '1' || process.argv.includes('--debug');
 
+export const EXPORT_FILE_PREFIX = 'export_';
+
+export interface ExportResult {
+  written: number;
+  totalCount: number | null;
+  files: number;
+  duplicates: number;
+}
+
+/** List export files in a directory, in page order. */
+export function listExportFiles(exportDir: string): string[] {
+  if (!fs.existsSync(exportDir)) return [];
+  return fs
+    .readdirSync(exportDir)
+    .filter((f) => f.startsWith(EXPORT_FILE_PREFIX) && f.endsWith('.json'))
+    .sort()
+    .map((f) => path.join(exportDir, f));
+}
+
 /**
- * Query all documents matching the configured query using rowid cursor pagination.
+ * Query all documents matching the configured query and write one export file per page.
+ * Old export files in `outputDir` are removed first.
  */
-export async function queryAllDocuments(
+export async function exportAllDocuments(
   config: Config,
   sourceQuery: SourceQuery,
-): Promise<CoveoSearchResult[]> {
+  outputDir: string,
+  options: { limit?: number | null } = {},
+): Promise<ExportResult> {
   const pageSize = config.search.numberOfResults || 1000;
   const { org, apiKey, platform } = config.search;
+  // The cursor needs rowid on every result, so always request it.
+  const fieldsToInclude = config.search.fieldsToInclude?.length
+    ? Array.from(new Set([...config.search.fieldsToInclude, 'rowid']))
+    : undefined;
+  const maxPages = config.search.maxPages ?? Infinity;
+  const limit = options.limit ?? null;
   const searchUrl = `${platform}/rest/search/v2?organizationId=${org}`;
 
   console.log(`\n🔍 Querying Coveo Search API...`);
@@ -30,22 +58,27 @@ export async function queryAllDocuments(
   console.log(`   Pipeline: ${sourceQuery.pipeline || '(default)'}`);
   console.log(`   Platform: ${platform}`);
   console.log(`   Page size: ${pageSize}`);
+  console.log(`   Fields: ${fieldsToInclude?.length ? `${fieldsToInclude.length} (fieldsToInclude)` : 'all'}`);
+  console.log(`   Max pages: ${maxPages === Infinity ? 'no limit' : maxPages}`);
+  if (limit) console.log(`   Limit: ${limit} documents`);
   console.log('');
 
-  const allResults: CoveoSearchResult[] = [];
+  fs.mkdirSync(outputDir, { recursive: true });
+  for (const old of listExportFiles(outputDir)) fs.unlinkSync(old);
+
   // rowid values (~1.8e18) exceed Number.MAX_SAFE_INTEGER, so keep them as exact strings.
   let lastRowId: string | null = null;
   const seen = new Set<string>();
   let duplicates = 0;
   let totalCount: number | null = null;
+  let written = 0;
   let page = 0;
-  const maxPages = 300; // Safety limit (300 × 1000 = 300k docs max)
 
   while (page < maxPages) {
     const cursorFilter = lastRowId !== null ? `@rowid>${lastRowId}` : '';
     const aq = cursorFilter ? `${sourceQuery.query} ${cursorFilter}` : sourceQuery.query;
 
-    const body = {
+    const body: Record<string, unknown> = {
       q: '',
       aq,
       numberOfResults: pageSize,
@@ -54,11 +87,12 @@ export async function queryAllDocuments(
       sortField: '@rowid',
       pipeline: sourceQuery.pipeline || '',
     };
+    if (fieldsToInclude?.length) body['fieldsToInclude'] = fieldsToInclude;
 
     if (DEBUG) {
       console.log(`\n── DEBUG: Request (page ${page + 1}) ──`);
       console.log(`   cursor (lastRowId): ${lastRowId}`);
-      console.log(`   Body:\n${JSON.stringify(body, null, 2)}`);
+      console.log(`   aq: ${aq}`);
     }
 
     const response = await fetch(searchUrl, {
@@ -73,7 +107,7 @@ export async function queryAllDocuments(
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new Error(`Search API error (${response.status}): ${errorText}`);
+      throw new Error(`Search API error (${response.status}): ${errorText.slice(0, 2000)}`);
     }
 
     // Parse with the source-text reviver so 64-bit integer fields keep their exact digits.
@@ -90,22 +124,27 @@ export async function queryAllDocuments(
       console.log('');
     }
 
-    if (DEBUG) {
-      console.log(`   Response totalCount: ${data.totalCount}, results: ${data.results?.length ?? 0}`);
-    }
-
     const results = data.results || [];
     if (results.length === 0) break;
 
-    for (const r of results) {
+    const fresh = results.filter((r) => {
       if (seen.has(r.uniqueId)) {
         duplicates++;
-        continue;
+        return false;
       }
       seen.add(r.uniqueId);
-      allResults.push(r);
+      return true;
+    });
+    const toWrite = limit ? fresh.slice(0, Math.max(0, limit - written)) : fresh;
+
+    if (toWrite.length > 0) {
+      const file = path.join(outputDir, `${EXPORT_FILE_PREFIX}${String(page + 1).padStart(5, '0')}.json`);
+      fs.writeFileSync(file, JSON.stringify(toWrite));
+      written += toWrite.length;
     }
-    console.log(`   Fetched ${results.length} (total: ${allResults.length} / ${totalCount})`);
+    console.log(`   Page ${page + 1}: ${results.length} fetched, ${written} / ${limit ?? totalCount} written`);
+
+    if (limit && written >= limit) break;
 
     // Advance cursor
     const lastResult = results[results.length - 1]!;
@@ -118,38 +157,12 @@ export async function queryAllDocuments(
     page++;
   }
 
-  console.log(`\n✅ Search complete: ${allResults.length} documents retrieved`);
-  if (duplicates > 0) console.warn(`   ⚠  Dropped ${duplicates} duplicate results (same uniqueId)`);
-  if (totalCount !== null && allResults.length !== totalCount) {
-    console.warn(`   ⚠  Retrieved ${allResults.length} but totalCount was ${totalCount}`);
+  const files = listExportFiles(outputDir).length;
+  console.log(`\n✅ Search complete: ${written} documents written to ${files} file(s) in ${outputDir}`);
+  if (duplicates > 0) console.warn(`   ⚠️  Dropped ${duplicates} duplicate results (same uniqueId)`);
+  if (!limit && totalCount !== null && written !== totalCount) {
+    console.warn(`   ⚠️  Wrote ${written} but totalCount was ${totalCount} (documents changed during the run?)`);
   }
-  return allResults;
-}
-
-/**
- * Write raw search results to JSON files for inspection / later use
- */
-export function writeExportFiles(
-  results: CoveoSearchResult[],
-  outputDir: string,
-  batchSize: number = 1000,
-): void {
-  if (!fs.existsSync(outputDir)) {
-    fs.mkdirSync(outputDir, { recursive: true });
-  }
-
-  // Clean old exports
-  const oldFiles = fs.readdirSync(outputDir).filter((f) => f.endsWith('.json'));
-  oldFiles.forEach((f) => fs.unlinkSync(path.join(outputDir, f)));
-
-  const totalBatches = Math.ceil(results.length / batchSize);
-
-  for (let i = 0; i < totalBatches; i++) {
-    const batch = results.slice(i * batchSize, (i + 1) * batchSize);
-    const filename = path.join(outputDir, `export_${String(i + 1).padStart(4, '0')}.json`);
-    fs.writeFileSync(filename, JSON.stringify(batch, null, 2));
-    console.log(`   Wrote ${batch.length} documents to ${path.basename(filename)}`);
-  }
-
-  console.log(`\n📁 Exported ${results.length} documents to ${totalBatches} file(s) in ${outputDir}`);
+  if (page >= maxPages) console.warn(`   ⚠️  Stopped at maxPages (${maxPages})`);
+  return { written, totalCount, files, duplicates };
 }
