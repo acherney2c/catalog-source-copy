@@ -36,8 +36,6 @@ export interface StreamConfig {
   batchSize: number;
   maxRetries: number;
   retryAfter: number;
-  /** Pause between chunks, to stay under the Stream API burst limit. Default 1000 ms. */
-  chunkDelayMs?: number;
   sources: Record<SourceType, StreamSourceConfig>;
 }
 

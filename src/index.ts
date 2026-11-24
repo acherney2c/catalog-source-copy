@@ -245,7 +245,7 @@ async function runPipeline(config: Config, sourceType: SourceType): Promise<Pipe
     transformedBatches(files, transformConfig, mode === 'stream-only' ? limit : null),
     config.stream,
     streamSourceConfig?.sourceId ?? '(none)',
-    { dryRun },
+    { dryRun, stagingDir: path.join(EXPORT_BASE, `stream_${sourceType}`) },
   );
 
   return {

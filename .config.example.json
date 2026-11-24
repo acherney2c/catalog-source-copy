@@ -35,8 +35,7 @@
       "availability": {
         "sourceId": "your-destination-availability-source-id"
       }
-    },
-    "chunkDelayMs": 1000
+    }
   },
   "transform": {
     "products": {

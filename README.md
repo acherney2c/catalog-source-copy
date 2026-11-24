@@ -247,9 +247,17 @@ Each document is a flat JSON object with `documentId` at the top level:
 
 ## Throttling
 
-The Stream API has an organization-wide burst limit. When it is hit, the `/chunk` request
-returns 429 `STREAM_API_BURST_LIMIT_REACHED` with "Try again after N seconds". The tool waits
-that long and retries the same chunk, up to `maxRetries`. If a chunk still fails, the run
-stops **without closing the stream**, so the source keeps its previous content (an unclosed
-stream expires on its own). Larger `batchSize` values (thousands of documents, up to the
-256 MB chunk limit) mean fewer requests.
+Streaming uses Coveo's official `@coveo/push-api-client` (`CatalogSource.batchStreamDocumentsFromFiles`):
+
+- Transformed documents are staged under `export_output/stream_<type>/`, then streamed one
+  chunk at a time (`maxConcurrent: 1`), with chunks of about 5 MB.
+- Throttled requests (429, e.g. `STREAM_API_BURST_LIMIT_REACHED`) are retried by the client:
+  `maxRetries` attempts, first wait `retryAfter` ms, doubling each time.
+- If a chunk still fails, the run stops **without closing the stream**, so the source keeps
+  its previous content (an unclosed stream expires on its own). By default the client would
+  log the error and close the stream with a partial catalog.
+- `createFields: false`: the client does not create missing fields in the destination org.
+- `--dry-run` stages the files and runs the client's own parser over every document, without
+  any network calls.
+
+`batchSize` is not used for streaming; the client sizes chunks itself.

@@ -1,21 +1,14 @@
 /**
  * stream.ts — Push catalog documents to a Coveo Catalog source via the Stream API
  *
- * Uses direct HTTP calls with retries on 429/5xx (coveo-pushapi-cli swallowed 429s
- * and reported lost chunks as uploaded). Flow:
- *
- *   1. POST  /stream/open         → get streamId + pre-signed S3 uploadUri
- *   2. PUT   {uploadUri} (AWS S3) → upload first chunk payload
- *   3. POST  /stream/{id}/chunk   → get next pre-signed S3 uploadUri
- *   4. PUT   {uploadUri} (AWS S3) → upload next chunk payload
- *      (repeat 3–4 for every subsequent chunk)
- *   5. POST  /stream/{id}/close   → finalize; removes docs not in stream
- *
- * Document payload format: { AddOrUpdate: CatalogDocument[] }
- * Each document must have a `documentId` field (checked case-insensitively by the library).
+ * Streaming uses Coveo's official @coveo/push-api-client (CatalogSource), which retries
+ * throttled (429) requests. cleanSource uses direct HTTP calls so it can send an empty
+ * payload.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+
+import { CatalogSource, Region } from '@coveo/push-api-client';
 
 import type { CatalogDocument, PipelineResult, StreamChunkPayload, StreamConfig } from './types.js';
 
@@ -29,144 +22,118 @@ function extractHostname(platform: string): string {
   return platform.replace(/^https?:\/\//, '').replace(/\/+$/, '');
 }
 
-// ─── HTTP with throttling retries ────────────────────────────────────────────
+// ─── Official client ─────────────────────────────────────────────────────────
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** Seconds to wait from a 429: Retry-After header, or "Try again after N seconds" in the body. */
-function retryAfterMs(res: Response, body: string, fallbackMs: number): number {
-  const header = Number(res.headers.get('retry-after'));
-  if (Number.isFinite(header) && header > 0) return header * 1000;
-  const m = /after (\d+) seconds/i.exec(body);
-  return m ? Number(m[1]) * 1000 : fallbackMs;
-}
-
-/**
- * fetch with retries on 429 and 5xx. Waits as long as the API asks (plus 5 s), or
- * retryAfter doubling per attempt. Throws after maxRetries so a failed chunk is never
- * silently skipped.
- */
-async function fetchWithRetry(
-  url: string,
-  init: RequestInit,
-  label: string,
-  config: StreamConfig,
-): Promise<Response> {
-  const maxRetries = config.maxRetries ?? 10;
-  let backoff = config.retryAfter ?? 5000;
-  for (let attempt = 0; ; attempt++) {
-    const res = await fetch(url, init);
-    if (res.ok) return res;
-    const body = await res.text();
-    const retryable = res.status === 429 || res.status >= 500;
-    if (!retryable || attempt >= maxRetries) {
-      throw new Error(`${label} failed (${res.status}) after ${attempt + 1} attempt(s): ${body.slice(0, 500)}`);
-    }
-    const wait = res.status === 429 ? retryAfterMs(res, body, backoff) + 5000 : backoff;
-    console.warn(`   ⏳ ${label}: ${res.status}, retry ${attempt + 1}/${maxRetries} in ${Math.round(wait / 1000)} s`);
-    await sleep(wait);
-    backoff *= 2;
-  }
+/** Map a platform URL (api-au.cloud.coveo.com) to the client's region. */
+function regionFromPlatform(platform: string): Region {
+  const host = extractHostname(platform);
+  const m = /^(?:api|platform)-([a-z]+)\./.exec(host);
+  const code = (m?.[1] ?? 'us').toUpperCase();
+  const region = (Region as Record<string, Region>)[code];
+  if (!region) throw new Error(`Unknown Coveo region "${code}" in platform ${platform}`);
+  return region;
 }
 
 // ─── High-level orchestrator ─────────────────────────────────────────────────
 
 /**
- * Stream documents to a Coveo Catalog source.
+ * Stream documents to a Coveo Catalog source with @coveo/push-api-client.
  *
- * `batches` yields documents in groups (one export file at a time), so memory use stays
- * at one group. Each group is pushed in chunks of `config.batchSize`. On close, any
- * documents NOT in the stream are removed from the source (full rebuild).
+ * `batches` yields documents one export file at a time; each group is written to its own
+ * file under `stagingDir`, then the client streams the whole directory:
+ * open stream → one chunk per ~5 MB of documents → close stream (full rebuild: documents
+ * not in the stream are removed).
+ *
+ * Client options, chosen on purpose:
+ * - createFields: false — do not create fields in the destination org (field limit).
+ * - maxConcurrent: 1 — upload chunks one at a time, to stay under the Stream API burst limit.
+ * - 429s are retried by the client (retryAfter / maxRetries / timeMultiple from config).
+ * - A chunk that still fails throws from onBatchError, which stops the run BEFORE the
+ *   stream is closed, so the source keeps its previous content. (The client would
+ *   otherwise log the failure and close the stream with a partial catalog.)
  */
 export async function streamBatches(
   batches: AsyncIterable<CatalogDocument[]>,
   config: StreamConfig,
   sourceId: string,
-  options: { dryRun?: boolean } = {},
+  options: { dryRun?: boolean; stagingDir: string },
 ): Promise<PipelineResult> {
-  const { batchSize = 500 } = config;
-  const { dryRun = false } = options;
+  const { dryRun = false, stagingDir } = options;
+  const region = regionFromPlatform(config.platform);
 
   console.log(`\n📤 Stream API Configuration:`);
   console.log(`   Organization: ${config.org}`);
   console.log(`   Source ID:    ${sourceId}`);
-  console.log(`   Platform:     ${config.platform}`);
-  console.log(`   Batch size:   ${batchSize}`);
+  console.log(`   Region:       ${region}`);
+  console.log(`   Retries:      ${config.maxRetries} (first wait ${config.retryAfter} ms, x2 each)`);
   console.log(`   Dry run:      ${dryRun}`);
   console.log('');
 
-  // ── Dry run: count documents and chunks, write a sample payload ──
+  // ── Stage transformed documents as files the client can read ──
+  fs.rmSync(stagingDir, { recursive: true, force: true });
+  fs.mkdirSync(stagingDir, { recursive: true });
+  let total = 0;
+  let files = 0;
+  let sample: CatalogDocument[] | null = null;
+  for await (const group of batches) {
+    if (group.length === 0) continue;
+    if (!sample) sample = group.slice(0, 3);
+    files++;
+    fs.writeFileSync(path.join(stagingDir, `docs_${String(files).padStart(5, '0')}.json`), JSON.stringify(group));
+    total += group.length;
+  }
+  console.log(`📝 Staged ${total} documents in ${files} file(s) under ${stagingDir}`);
+
   if (dryRun) {
-    let total = 0;
-    let chunks = 0;
-    let sample: CatalogDocument[] | null = null;
-    for await (const group of batches) {
-      if (!sample) sample = group.slice(0, 3);
-      total += group.length;
-      chunks += Math.ceil(group.length / batchSize);
+    // Validate the first staged file with the client's own parser (no network calls).
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // The parser is not in the package's public exports, so load it by file path.
+    const parserPath = path.join(path.dirname(require.resolve('@coveo/push-api-client')), 'validation', 'parseFile.js');
+    const { parseAndGetDocumentBuilderFromJSONDocument } = require(parserPath) as {
+      parseAndGetDocumentBuilderFromJSONDocument: (p: string) => Promise<unknown[]>;
+    };
+    // Parse every staged file, so a document the client rejects fails here, not mid-stream.
+    let parsedTotal = 0;
+    for (const f of fs.readdirSync(stagingDir).sort()) {
+      parsedTotal += (await parseAndGetDocumentBuilderFromJSONDocument(path.join(stagingDir, f))).length;
     }
-    console.log('🏁 DRY RUN — Skipping actual stream.');
-    console.log(`   Total: ${total} documents`);
-    console.log(`   Chunks: ${chunks}`);
+    console.log(`🏁 DRY RUN — Skipping actual stream. Client parser accepted ${parsedTotal} of ${total} documents.`);
 
     const samplePayload: StreamChunkPayload = { addOrUpdate: sample ?? [], delete: [] };
     const outputDir = path.resolve(process.cwd(), 'export_output');
-    fs.mkdirSync(outputDir, { recursive: true });
-    const samplePath = path.join(outputDir, 'sample_stream_payload.json');
-    fs.writeFileSync(samplePath, JSON.stringify(samplePayload, null, 2));
-    console.log(`   Sample payload written to: ${samplePath}`);
-
+    fs.writeFileSync(path.join(outputDir, 'sample_stream_payload.json'), JSON.stringify(samplePayload, null, 2));
     return { searched: 0, transformed: total, streamed: 0, failed: 0, dryRun: true };
   }
 
-  // ── Real stream ──
-  const hostname = extractHostname(config.platform);
-  const pushBase = `https://${hostname}/push/v1/organizations/${config.org}/sources/${sourceId}`;
-  const headers = { Authorization: `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' };
-  const chunkDelayMs = config.chunkDelayMs ?? 1000;
+  const source = new CatalogSource(config.apiKey, config.org, {
+    region,
+    retryAfter: config.retryAfter,
+    maxRetries: config.maxRetries,
+    timeMultiple: 2,
+  });
+
   let streamed = 0;
   let chunk = 0;
-
-  console.log('🔄 Opening stream...');
-  const openRes = await fetchWithRetry(`${pushBase}/stream/open`, { method: 'POST', headers }, 'Stream open', config);
-  const { streamId, uploadUri: firstUri } = (await openRes.json()) as { streamId: string; uploadUri: string };
-  console.log(`   ✓ Stream opened (id: ${streamId})`);
-  let nextUri: string | null = firstUri;
-
-  // Any error below propagates WITHOUT closing the stream: closing would replace the
-  // source with only the documents sent so far. An unclosed stream expires on its own.
-  for await (const group of batches) {
-    for (let start = 0; start < group.length; start += batchSize) {
-      const batch = group.slice(start, start + batchSize);
+  console.log('🔄 Streaming (open → chunks → close)...');
+  await source
+    .batchStreamDocumentsFromFiles(sourceId, [stagingDir], { createFields: false, maxConcurrent: 1 })
+    .onBatchUpload(({ batch, progress }) => {
       chunk++;
-      let uri = nextUri;
-      if (!uri) {
-        const res = await fetchWithRetry(`${pushBase}/stream/${streamId}/chunk`, { method: 'POST', headers }, `Chunk ${chunk} request`, config);
-        uri = ((await res.json()) as { uploadUri: string }).uploadUri;
-      }
-      await fetchWithRetry(
-        uri,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/octet-stream', 'x-amz-server-side-encryption': 'AES256' },
-          body: JSON.stringify({ AddOrUpdate: batch }),
-        },
-        `Chunk ${chunk} upload`,
-        config,
-      );
-      nextUri = null;
       streamed += batch.length;
-      console.log(`   ✓ Chunk ${chunk} uploaded (${batch.length} docs, ${streamed} total)`);
-      if (chunkDelayMs > 0) await sleep(chunkDelayMs);
-    }
-  }
-
-  console.log('\n🔄 Closing stream...');
-  await fetchWithRetry(`${pushBase}/stream/${streamId}/close`, { method: 'POST', headers }, 'Stream close', config);
+      const left = progress ? `, ${progress.remainingDocumentCount} left` : '';
+      console.log(`   ✓ Chunk ${chunk} uploaded (${batch.length} docs, ${streamed} total${left})`);
+    })
+    .onBatchError((err, { batch }) => {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`   ✗ Chunk ${chunk + 1} failed after retries (${batch.length} docs): ${message}`);
+      console.error('   Stopping WITHOUT closing the stream; the source keeps its previous content.');
+      throw err instanceof Error ? err : new Error(message);
+    })
+    .batch();
   console.log('   ✓ Stream closed — source will update shortly');
 
   console.log(`\n✅ Stream complete: ${streamed} streamed in ${chunk} chunks, 0 failed`);
-  return { searched: 0, transformed: streamed, streamed, failed: 0, dryRun: false };
+  return { searched: 0, transformed: total, streamed, failed: 0, dryRun: false };
 }
 
 /**
