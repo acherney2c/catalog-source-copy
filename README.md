@@ -244,3 +244,12 @@ Each document is a flat JSON object with `documentId` at the top level:
 
 - **Node.js 18+** (for native `fetch` support)
 - **TypeScript** (type-checking via `tsc`, execution via `tsx`)
+
+## Throttling
+
+The Stream API has an organization-wide burst limit. When it is hit, the `/chunk` request
+returns 429 `STREAM_API_BURST_LIMIT_REACHED` with "Try again after N seconds". The tool waits
+that long and retries the same chunk, up to `maxRetries`. If a chunk still fails, the run
+stops **without closing the stream**, so the source keeps its previous content (an unclosed
+stream expires on its own). Larger `batchSize` values (thousands of documents, up to the
+256 MB chunk limit) mean fewer requests.

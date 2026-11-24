@@ -1,8 +1,8 @@
 /**
  * stream.ts — Push catalog documents to a Coveo Catalog source via the Stream API
  *
- * Uses coveo-pushapi-cli's StreamApi class which implements the correct
- * two-phase upload flow:
+ * Uses direct HTTP calls with retries on 429/5xx (coveo-pushapi-cli swallowed 429s
+ * and reported lost chunks as uploaded). Flow:
  *
  *   1. POST  /stream/open         → get streamId + pre-signed S3 uploadUri
  *   2. PUT   {uploadUri} (AWS S3) → upload first chunk payload
@@ -19,27 +19,6 @@ import * as path from 'node:path';
 
 import type { CatalogDocument, PipelineResult, StreamChunkPayload, StreamConfig } from './types.js';
 
-// ─── Types for the untyped coveo-pushapi-cli module ──────────────────────────
-
-interface CoveoCliConfig {
-  org: string;
-  source: string;
-  apiKey: string;
-  platform: string;
-  useStreamApi: boolean;
-}
-
-interface CoveoStreamApiInstance {
-  openStream(): Promise<{ streamId: string; uploadUri: string }>;
-  pushJsonPayload(data: { AddOrUpdate: CatalogDocument[] }): Promise<void>;
-  closeStream(): Promise<void>;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const { StreamApi: CoveoStreamApi } = require('coveo-pushapi-cli') as {
-  StreamApi: new (config: CoveoCliConfig) => CoveoStreamApiInstance;
-};
-
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 /**
@@ -50,10 +29,50 @@ function extractHostname(platform: string): string {
   return platform.replace(/^https?:\/\//, '').replace(/\/+$/, '');
 }
 
+// ─── HTTP with throttling retries ────────────────────────────────────────────
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Seconds to wait from a 429: Retry-After header, or "Try again after N seconds" in the body. */
+function retryAfterMs(res: Response, body: string, fallbackMs: number): number {
+  const header = Number(res.headers.get('retry-after'));
+  if (Number.isFinite(header) && header > 0) return header * 1000;
+  const m = /after (\d+) seconds/i.exec(body);
+  return m ? Number(m[1]) * 1000 : fallbackMs;
+}
+
+/**
+ * fetch with retries on 429 and 5xx. Waits as long as the API asks (plus 5 s), or
+ * retryAfter doubling per attempt. Throws after maxRetries so a failed chunk is never
+ * silently skipped.
+ */
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  label: string,
+  config: StreamConfig,
+): Promise<Response> {
+  const maxRetries = config.maxRetries ?? 10;
+  let backoff = config.retryAfter ?? 5000;
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, init);
+    if (res.ok) return res;
+    const body = await res.text();
+    const retryable = res.status === 429 || res.status >= 500;
+    if (!retryable || attempt >= maxRetries) {
+      throw new Error(`${label} failed (${res.status}) after ${attempt + 1} attempt(s): ${body.slice(0, 500)}`);
+    }
+    const wait = res.status === 429 ? retryAfterMs(res, body, backoff) + 5000 : backoff;
+    console.warn(`   ⏳ ${label}: ${res.status}, retry ${attempt + 1}/${maxRetries} in ${Math.round(wait / 1000)} s`);
+    await sleep(wait);
+    backoff *= 2;
+  }
+}
+
 // ─── High-level orchestrator ─────────────────────────────────────────────────
 
 /**
- * Stream documents to a Coveo Catalog source using coveo-pushapi-cli's StreamApi.
+ * Stream documents to a Coveo Catalog source.
  *
  * `batches` yields documents in groups (one export file at a time), so memory use stays
  * at one group. Each group is pushed in chunks of `config.batchSize`. On close, any
@@ -101,51 +120,53 @@ export async function streamBatches(
   }
 
   // ── Real stream ──
-  const cliConfig: CoveoCliConfig = {
-    org: config.org,
-    source: sourceId,
-    apiKey: config.apiKey,
-    platform: extractHostname(config.platform),
-    useStreamApi: true,
-  };
-
-  const api = new CoveoStreamApi(cliConfig);
+  const hostname = extractHostname(config.platform);
+  const pushBase = `https://${hostname}/push/v1/organizations/${config.org}/sources/${sourceId}`;
+  const headers = { Authorization: `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' };
+  const chunkDelayMs = config.chunkDelayMs ?? 1000;
   let streamed = 0;
-  let failed = 0;
   let chunk = 0;
 
-  try {
-    console.log('🔄 Opening stream...');
-    await api.openStream();
-    console.log('   ✓ Stream opened');
+  console.log('🔄 Opening stream...');
+  const openRes = await fetchWithRetry(`${pushBase}/stream/open`, { method: 'POST', headers }, 'Stream open', config);
+  const { streamId, uploadUri: firstUri } = (await openRes.json()) as { streamId: string; uploadUri: string };
+  console.log(`   ✓ Stream opened (id: ${streamId})`);
+  let nextUri: string | null = firstUri;
 
-    for await (const group of batches) {
-      for (let start = 0; start < group.length; start += batchSize) {
-        const batch = group.slice(start, start + batchSize);
-        chunk++;
-        try {
-          await api.pushJsonPayload({ AddOrUpdate: batch });
-          streamed += batch.length;
-          console.log(`   ✓ Chunk ${chunk} uploaded (${batch.length} docs, ${streamed} total)`);
-        } catch (err) {
-          failed += batch.length;
-          const message = err instanceof Error ? err.message : String(err);
-          console.error(`   ✗ Chunk ${chunk} failed (${batch.length} docs): ${message}`);
-        }
+  // Any error below propagates WITHOUT closing the stream: closing would replace the
+  // source with only the documents sent so far. An unclosed stream expires on its own.
+  for await (const group of batches) {
+    for (let start = 0; start < group.length; start += batchSize) {
+      const batch = group.slice(start, start + batchSize);
+      chunk++;
+      let uri = nextUri;
+      if (!uri) {
+        const res = await fetchWithRetry(`${pushBase}/stream/${streamId}/chunk`, { method: 'POST', headers }, `Chunk ${chunk} request`, config);
+        uri = ((await res.json()) as { uploadUri: string }).uploadUri;
       }
+      await fetchWithRetry(
+        uri,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/octet-stream', 'x-amz-server-side-encryption': 'AES256' },
+          body: JSON.stringify({ AddOrUpdate: batch }),
+        },
+        `Chunk ${chunk} upload`,
+        config,
+      );
+      nextUri = null;
+      streamed += batch.length;
+      console.log(`   ✓ Chunk ${chunk} uploaded (${batch.length} docs, ${streamed} total)`);
+      if (chunkDelayMs > 0) await sleep(chunkDelayMs);
     }
-
-    console.log('\n🔄 Closing stream...');
-    await api.closeStream();
-    console.log('   ✓ Stream closed — source will update shortly');
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`\n❌ Stream error: ${message}`);
-    throw err;
   }
 
-  console.log(`\n✅ Stream complete: ${streamed} streamed, ${failed} failed`);
-  return { searched: 0, transformed: streamed + failed, streamed, failed, dryRun: false };
+  console.log('\n🔄 Closing stream...');
+  await fetchWithRetry(`${pushBase}/stream/${streamId}/close`, { method: 'POST', headers }, 'Stream close', config);
+  console.log('   ✓ Stream closed — source will update shortly');
+
+  console.log(`\n✅ Stream complete: ${streamed} streamed in ${chunk} chunks, 0 failed`);
+  return { searched: 0, transformed: streamed, streamed, failed: 0, dryRun: false };
 }
 
 /**
