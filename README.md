@@ -91,6 +91,7 @@ Memory use stays at one page or one export file, so large catalogs (hundreds of 
     "numberOfResults": 1000,  // results per page (max 1000)
     "fieldsToInclude": [],    // optional: only fetch these fields (smaller pages)
     "maxPages": 300,          // optional: stop after N pages (default: no limit)
+    "dictionaryFields": false, // optional: also export dictionary (key-value) field values
     "sources": {
       "products": {
         "query": "@objecttype==product",    // search query for products
@@ -155,6 +156,7 @@ Memory use stays at one page or one export file, so large catalogs (hundreds of 
 | `numberOfResults` | Results per page (max 1000) | `1000` |
 | `fieldsToInclude` | Only fetch these fields (Search API `fieldsToInclude`); `rowid` is always added for the cursor | all fields |
 | `maxPages` | Stop after this many pages | no limit |
+| `dictionaryFields` | Also export dictionary (key-value) field values, see [Dictionary fields](#dictionary-fields) | `false` |
 | `sources.{type}.query` | Search query for this source type | *required* |
 | `sources.{type}.pipeline` | Query pipeline name | `""` |
 
@@ -180,6 +182,29 @@ Memory use stays at one page or one export file, so large catalogs (hundreds of 
 | `documentIdField` | Raw field to use as documentId | `"documentId"` |
 | `titleField` | Raw field to use as title | `"title"` |
 | `staticFields` | Constants added to every document | `{}` |
+
+## Dictionary fields
+
+A dictionary field holds a default value plus one value per key (for example a price per store). The Search API only returns the default value in a normal query, so by default a copy loses the per-key values.
+
+**To turn it on**, set `search.dictionaryFields` to `true` in `.config.json`:
+
+```json
+"search": {
+  "dictionaryFields": true
+}
+```
+
+Then run the pipeline as usual (`npm run search`, `npm start`, or `--dry-run` to check the payload first).
+
+What it changes:
+- **Search request:** each query is sent with `debug: true` and `searchHub: "AdminConsole"`, and the URL gets `viewAllContent=1`, the way the Admin Console content browser reads documents. Each result then carries `rawKeyValueEntries`. The log line `Dictionary fields: yes` confirms it is on.
+- **Transform:** each dictionary field replaces its plain value. `fieldMapping` and `excludeFields` apply to it like any other field.
+  - Default plus keys: pushed as an object, with the default under the `""` key, for example `{ "": 8.76, "store1": 9.10, "store2": 8.50 }`.
+  - Default only (no keys): pushed as a plain value. An object would turn the metadata into key-value form, and any non-dictionary field mapped from it (for example `title=%[ec_name]`) would be indexed empty.
+- **Page size:** responses are larger. If a page fails with `ResponseExceededMaximumSizeException`, lower `numberOfResults` or set `fieldsToInclude`.
+- **Access:** the API key must be allowed to use `viewAllContent` and debug queries.
+- **Destination:** the dictionary fields must exist as dictionary fields in the destination org (`createFields` is `false`).
 
 ## Files
 
