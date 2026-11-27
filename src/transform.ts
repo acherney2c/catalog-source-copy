@@ -174,10 +174,19 @@ function transformDocument(
     if (excludeSet.has(lowerKey)) continue;
     const target = mappingLookup.get(lowerKey) ?? (includeAllFields ? key : undefined);
     if (!target) continue;
+    const others = entry.others ?? {};
+    const hasDefault = entry.default !== undefined && entry.default !== null;
+    // Only a default value: push it plain, as the original feed did. An object here would
+    // also turn the metadata into key-value form for every mapping that reads it, and a
+    // non-dictionary field mapped from it (e.g. title=%[ec_name]) would come out empty.
+    if (Object.keys(others).length === 0) {
+      if (hasDefault) doc[target] = entry.default;
+      continue;
+    }
     const value: Record<string, unknown> = {};
-    if (entry.default !== undefined && entry.default !== null) value[''] = entry.default;
-    Object.assign(value, entry.others ?? {});
-    if (Object.keys(value).length > 0) doc[target] = value;
+    if (hasDefault) value[''] = entry.default;
+    Object.assign(value, others);
+    doc[target] = value;
   }
 
   // Apply static fields (constants defined in config, override any existing)
