@@ -4,6 +4,7 @@
     "apiKey": "your-search-api-key",
     "platform": "https://platform-au.cloud.coveo.com",
     "numberOfResults": 1000,
+    "dictionaryFields": false,
     "sources": {
       "products": {
         "query": "@objecttype==product",

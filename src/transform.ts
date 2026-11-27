@@ -165,6 +165,21 @@ function transformDocument(
     // If includeAllFields is false and field is not mapped, skip it
   }
 
+  // Dictionary fields (only present when search.dictionaryFields is on). The Push/Stream
+  // API takes a key-value field as an object; the "" key sets the field's default value
+  // (a "default" key would be indexed as an ordinary key named "default"). These replace
+  // the plain raw value, which holds only the default.
+  for (const [key, entry] of Object.entries(searchResult.rawKeyValueEntries ?? {})) {
+    const lowerKey = key.toLowerCase();
+    if (excludeSet.has(lowerKey)) continue;
+    const target = mappingLookup.get(lowerKey) ?? (includeAllFields ? key : undefined);
+    if (!target) continue;
+    const value: Record<string, unknown> = {};
+    if (entry.default !== undefined && entry.default !== null) value[''] = entry.default;
+    Object.assign(value, entry.others ?? {});
+    if (Object.keys(value).length > 0) doc[target] = value;
+  }
+
   // Apply static fields (constants defined in config, override any existing)
   for (const [key, value] of Object.entries(staticFields)) {
     doc[key] = value;

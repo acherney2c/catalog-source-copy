@@ -22,6 +22,13 @@ export interface SearchConfig {
   fieldsToInclude?: string[];
   /** Stop after this many pages. Omit for no limit. */
   maxPages?: number;
+  /**
+   * Also export dictionary (key-value) field values. Sends the query with debug: true,
+   * searchHub AdminConsole and viewAllContent, the way the Admin Console content browser
+   * does, so each result carries rawKeyValueEntries. Responses are larger: lower
+   * numberOfResults if a page exceeds the Search API's 20 MB limit.
+   */
+  dictionaryFields?: boolean;
   sources: Record<SourceType, SourceQuery>;
 }
 
@@ -66,7 +73,15 @@ export interface CoveoSearchResult {
   score: number;
   percentScore: number;
   raw: Record<string, unknown>;
+  /** Dictionary field values; only returned for debug queries (search.dictionaryFields). */
+  rawKeyValueEntries?: Record<string, DictionaryFieldValue>;
   [key: string]: unknown;
+}
+
+/** One dictionary field as the Search API returns it: the default value plus one value per key. */
+export interface DictionaryFieldValue {
+  default?: unknown;
+  others?: Record<string, unknown>;
 }
 
 export interface CoveoSearchResponse {

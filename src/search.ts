@@ -50,7 +50,9 @@ export async function exportAllDocuments(
     : undefined;
   const maxPages = config.search.maxPages ?? Infinity;
   const limit = options.limit ?? null;
-  const searchUrl = `${platform}/rest/search/v2?organizationId=${org}`;
+  const dictionaryFields = config.search.dictionaryFields === true;
+  // viewAllContent needs a token with the "View all content" privilege (an admin/CLI token).
+  const searchUrl = `${platform}/rest/search/v2?organizationId=${org}${dictionaryFields ? '&viewAllContent=1' : ''}`;
 
   console.log(`\n🔍 Querying Coveo Search API...`);
   console.log(`   Organization: ${org}`);
@@ -60,6 +62,7 @@ export async function exportAllDocuments(
   console.log(`   Page size: ${pageSize}`);
   console.log(`   Fields: ${fieldsToInclude?.length ? `${fieldsToInclude.length} (fieldsToInclude)` : 'all'}`);
   console.log(`   Max pages: ${maxPages === Infinity ? 'no limit' : maxPages}`);
+  console.log(`   Dictionary fields: ${dictionaryFields ? 'yes (debug, AdminConsole, viewAllContent)' : 'no'}`);
   if (limit) console.log(`   Limit: ${limit} documents`);
   console.log('');
 
@@ -88,6 +91,11 @@ export async function exportAllDocuments(
       pipeline: sourceQuery.pipeline || '',
     };
     if (fieldsToInclude?.length) body['fieldsToInclude'] = fieldsToInclude;
+    if (dictionaryFields) {
+      // A debug query returns rawKeyValueEntries; AdminConsole is the Admin Console's hub.
+      body['debug'] = true;
+      body['searchHub'] = 'AdminConsole';
+    }
 
     if (DEBUG) {
       console.log(`\n── DEBUG: Request (page ${page + 1}) ──`);
