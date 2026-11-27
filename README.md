@@ -9,7 +9,7 @@ Supports both **product** and **availability** document types as separate catalo
 ```
 ┌──────────────────────┐     ┌──────────────────┐     ┌───────────────────────┐
 │  Coveo Search API v2 │────▶│   Transform      │────▶│  Coveo Stream API     │
-│  (source org)        │     │  (field mapping)  │     │  (destination org)    │
+│  (source org)        │     │  (field mapping) │     │  (destination org)    │
 └──────────────────────┘     └──────────────────┘     └───────────────────────┘
       search.ts                 transform.ts                stream.ts
 ```
